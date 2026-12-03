@@ -16,7 +16,8 @@ flowchart LR
     DS["DS18B20 Sensor Probe"] -->|"OneWire (D2)"| Nano["Arduino Nano Node (ATmega328P, 16 MHz)"]
     Nano -->|"UART TX (D1)"| Div["Voltage Divider (1k / 2k to 3.3V)"]
     Div -->|"UART RX (PA10)"| Nucleo["STM32 Nucleo-L476RG (Cortex-M4, 80 MHz)"]
-    Nucleo -->|"USB VCP (ST-Link)"| PC["PC Host (Python Attack & Telemetry HUD)"]
+    Nucleo -->|"USB VCP (ST-Link)"| PC["PC Edge Gateway (HUD & Attack Firewall)"]
+    PC -->|"HTTPS JSON (ACCEPT Only)"| Cloud["ThingsBoard Cloud"]
 ```
 
 ### The 5-Stage Verification Pipeline
@@ -249,9 +250,10 @@ python dashboard.py
 
 #### Key Features:
 - **Live Physical Sensor HUD:** Large 54px glowing readout of authentic DS18B20 temperature, Fahrenheit conversion, min/max recorded tracking, and dynamic thermal status pills (`OPTIMAL ROOM ENVELOPE`, `ELEVATED TEMPERATURE`, `HIGH THERMAL ALARM`).
-- **Real-Time Canvas Oscilloscope:** High-frequency trace of incoming temperature readings, annotated with color-coded attack detection markers in real time.
+- **ThingsBoard Cloud Edge Firewall:** Asynchronous HTTPS gateway pushing **only** STM32-verified `ACCEPT` telemetry (`temperature`, `temperature_f`, `counter`, `cycles`, `verified`) to `https://thingsboard.cloud/api/v1/<ACCESS_TOKEN>/telemetry` while blocking all `TAMPER`, `REPLAY`, `FALSE_DATA`, and `FLOOD` attacks at the edge. Supports UI Device Access Token input or `THINGSBOARD_TOKEN` environment variable.
+- **Auto-Scaling Canvas Oscilloscope:** High-frequency trace of incoming temperature readings, annotated with color-coded attack detection markers in real time.
 - **4-Stage Inline Verification Visualizer:** Visual stage-by-stage audit showing cycle counts and pass/drop indicators for Rate Limiter, HMAC-SHA256, Anti-Replay Window, and Plausibility Filter.
-- **One-Click Attack Injection Console:** Interactive buttons to trigger live `TAMPER`, `REPLAY`, `FALSE DATA`, `FLOOD`, and `BENCHMARK ALL` vectors directly against the connected hardware.
+- **One-Click Attack Injection Console:** Interactive buttons to trigger live `TAMPER`, `REPLAY`, `FALSE DATA`, `FLOOD`, and `BENCHMARK ALL` vectors directly against the connected hardware with automatic verifier recovery.
 - **Hardware Bus Watcher:** Automatically discovers, identifies, and connects to both the STM32 Nucleo Verifier (COM4) and Arduino Nano Sensor (COM3) using Server-Sent Events (SSE) and resilient fallback polling.
 
 ---

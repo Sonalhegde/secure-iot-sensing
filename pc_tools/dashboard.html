@@ -778,6 +778,48 @@
   .text-magenta { color: var(--magenta); }
   .text-amber { color: var(--amber); }
 
+  /* Cloud Gateway Firewall Panel */
+  .cloud-field-label {
+    font-size: 10px;
+    color: var(--text-muted);
+    letter-spacing: 1px;
+    margin-bottom: 4px;
+    display: block;
+  }
+
+  .cloud-input {
+    width: 100%;
+    background: #04070c;
+    color: #fff;
+    border: 1px solid var(--border-dim);
+    padding: 7px 9px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    outline: none;
+    margin-bottom: 10px;
+  }
+
+  .cloud-input:focus {
+    border-color: var(--cyan);
+    box-shadow: 0 0 8px rgba(0, 240, 255, 0.2);
+  }
+
+  .cloud-stats-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-top: 12px;
+  }
+
+  .cloud-stat-card {
+    background: #080d16;
+    border: 1px solid var(--border-dim);
+    padding: 8px 10px;
+  }
+
+  .cloud-stat-card.sent { border-color: rgba(0, 255, 136, 0.35); }
+  .cloud-stat-card.blocked { border-color: rgba(255, 0, 85, 0.35); }
+
   /* Modal / Progress Overlay */
   #attackOverlay {
     position: fixed;
@@ -919,6 +961,51 @@
         </div>
       </div>
 
+    </div>
+
+    <!-- ThingsBoard Cloud Edge Firewall Panel -->
+    <div class="panel" style="margin-top: 20px;">
+      <div class="panel-header">
+        <div class="panel-title">&#x2601; THINGSBOARD CLOUD GATEWAY</div>
+        <span class="device-tag" id="cloudBadge" style="color:var(--text-muted); border-color:var(--border-dim);">OFFLINE</span>
+      </div>
+
+      <label class="cloud-field-label" for="tbHostInput">THINGSBOARD CLOUD HOST</label>
+      <input class="cloud-input" id="tbHostInput" type="text" value="https://thingsboard.cloud" placeholder="https://thingsboard.cloud" />
+
+      <div style="display:grid; grid-template-columns: 2fr 1fr; gap:8px;">
+        <div>
+          <label class="cloud-field-label" for="tbTokenInput">DEVICE ACCESS TOKEN</label>
+          <input class="cloud-input" id="tbTokenInput" type="password" placeholder="Paste Device Access Token..." />
+        </div>
+        <div>
+          <label class="cloud-field-label" for="tbIntervalInput">INTERVAL (s)</label>
+          <input class="cloud-input" id="tbIntervalInput" type="number" step="0.5" min="0" value="0.5" />
+        </div>
+      </div>
+
+      <div style="display: grid; grid-template-columns: 1.4fr 1fr auto; gap: 6px;">
+        <button class="btn btn-green" id="btnCloudEnable" style="font-size: 10px; padding: 6px 8px;">ENABLE SYNC</button>
+        <button class="btn btn-magenta" id="btnCloudDisable" style="font-size: 10px; padding: 6px 8px;">PAUSE</button>
+        <button class="btn" id="btnCloudReset" style="font-size: 10px; padding: 6px 8px;">CLR</button>
+      </div>
+
+      <div class="cloud-stats-grid">
+        <div class="cloud-stat-card sent">
+          <div style="font-size:9px; color:var(--text-muted); letter-spacing:1px;">SENT (ACCEPT ONLY)</div>
+          <div class="text-green" style="font-family:var(--font-head); font-size:20px; margin:2px 0;" id="tbSentCount">0</div>
+          <div style="font-size:10px; color:var(--text-primary);" id="tbLastSent">--</div>
+        </div>
+        <div class="cloud-stat-card blocked">
+          <div style="font-size:9px; color:var(--text-muted); letter-spacing:1px;">BLOCKED AT EDGE</div>
+          <div class="text-magenta" style="font-family:var(--font-head); font-size:20px; margin:2px 0;" id="tbBlockedCount">0</div>
+          <div style="font-size:10px; color:var(--text-primary);" id="tbLastBlocked">--</div>
+        </div>
+      </div>
+
+      <div id="tbStatusLine" style="margin-top: 10px; font-size: 10px; color: var(--cyan); line-height: 1.4;">
+        Strict Filter Active: Only STM32 ACCEPT frames forward to ThingsBoard.
+      </div>
     </div>
 
     <!-- Cycle Savings Widget -->
@@ -1338,6 +1425,25 @@
       return;
     }
 
+    // Auto-scale vertical axis across observed readings with safe margin
+    const tempsOnly = tempHistory.map(p => Number(p.temp)).filter(v => !Number.isNaN(v));
+    let minT = Math.min(...tempsOnly);
+    let maxT = Math.max(...tempsOnly);
+    if (maxT - minT < 4.0) {
+      const mid = (maxT + minT) / 2.0;
+      minT = mid - 2.0;
+      maxT = mid + 2.0;
+    } else {
+      minT -= 1.0;
+      maxT += 1.0;
+    }
+    const padY = 16;
+    const mapY = (t) => {
+      const norm = (t - minT) / (maxT - minT);
+      const y = canvas.height - padY - norm * (canvas.height - 2 * padY);
+      return Math.max(padY, Math.min(canvas.height - padY, y));
+    };
+
     // Draw temperature trace
     ctx.lineWidth = 2;
     ctx.shadowBlur = 8;
@@ -1348,9 +1454,7 @@
     const stepX = canvas.width / Math.max(tempHistory.length - 1, 30);
     tempHistory.forEach((pt, i) => {
       const x = i * stepX;
-      // map temp around 24.0 C (+/- 15 C range)
-      const dy = (pt.temp - 24.0) * 8;
-      const y = zeroY - dy;
+      const y = mapY(Number(pt.temp));
 
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
@@ -1362,8 +1466,7 @@
     tempHistory.forEach((pt, i) => {
       if (pt.verdict !== "ACCEPT") {
         const x = i * stepX;
-        const dy = (pt.temp - 24.0) * 8;
-        const y = zeroY - dy;
+        const y = mapY(Number(pt.temp));
         ctx.fillStyle = (pt.verdict === "TAMPER" || pt.verdict === "FLOOD") ? "#ff0055" : "#ffaa00";
         ctx.beginPath();
         ctx.arc(x, y, 4, 0, Math.PI * 2);
@@ -1573,12 +1676,72 @@
             tempHistory.push({ temp: item.temp, verdict: item.verdict });
           });
         }
+
+        // Sync ThingsBoard Cloud Gateway status
+        if (data.cloud) {
+          updateCloudUi(data.cloud);
+        }
       }
     } catch (e) {
       // transient network wait
     }
   }
   setInterval(pollStatus, 500);
+
+  let cloudFieldsInitialized = false;
+  function updateCloudUi(cloud) {
+    if (!cloud) return;
+    if (!cloudFieldsInitialized) {
+      cloudFieldsInitialized = true;
+      const hIn = document.getElementById("tbHostInput");
+      const iIn = document.getElementById("tbIntervalInput");
+      if (hIn && cloud.host) hIn.value = cloud.host;
+      if (iIn && cloud.min_interval_s !== undefined) iIn.value = cloud.min_interval_s;
+    }
+
+    const badge = document.getElementById("cloudBadge");
+    const statusLine = document.getElementById("tbStatusLine");
+    document.getElementById("tbSentCount").textContent = cloud.uploaded_count || 0;
+    document.getElementById("tbBlockedCount").textContent = cloud.blocked_count || 0;
+
+    document.getElementById("tbLastSent").textContent =
+      cloud.last_upload_temp !== null && cloud.last_upload_temp !== undefined
+        ? `${Number(cloud.last_upload_temp).toFixed(2)} °C (#${cloud.last_upload_counter})`
+        : "--";
+
+    document.getElementById("tbLastBlocked").textContent =
+      cloud.last_blocked_verdict
+        ? `${cloud.last_blocked_verdict}: ${Number(cloud.last_blocked_temp).toFixed(2)} °C`
+        : "--";
+
+    if (!cloud.enabled) {
+      badge.textContent = "PAUSED";
+      badge.style.color = "var(--text-muted)";
+      badge.style.borderColor = "var(--border-dim)";
+      statusLine.style.color = "var(--text-muted)";
+      statusLine.textContent = cloud.has_token
+        ? `Gateway paused (Token ${cloud.token_masked} saved).`
+        : "Paste ThingsBoard Device Access Token and click ENABLE SYNC.";
+    } else if (cloud.last_error) {
+      badge.textContent = "ERROR";
+      badge.style.color = "var(--magenta)";
+      badge.style.borderColor = "var(--magenta)";
+      statusLine.style.color = "var(--magenta)";
+      statusLine.textContent = cloud.last_error;
+    } else if (cloud.last_http_status) {
+      badge.textContent = "SYNCING";
+      badge.style.color = "var(--green)";
+      badge.style.borderColor = "var(--green)";
+      statusLine.style.color = "var(--green)";
+      statusLine.textContent = `HTTP ${cloud.last_http_status} OK • Streaming ACCEPT frames to ThingsBoard (${cloud.token_masked})`;
+    } else {
+      badge.textContent = "ARMED";
+      badge.style.color = "var(--cyan)";
+      badge.style.borderColor = "var(--cyan)";
+      statusLine.style.color = "var(--cyan)";
+      statusLine.textContent = `Gateway armed (${cloud.token_masked}) — awaiting next ACCEPT packet...`;
+    }
+  }
 
   function handleLivePacket(pkt) {
     if (!pkt || pkt.temp === undefined) return;
@@ -1801,8 +1964,45 @@
     updateScorecard("");
   };
 
+  async function saveCloudConfig(enabled) {
+    const host = document.getElementById("tbHostInput").value.trim();
+    const token = document.getElementById("tbTokenInput").value.trim();
+    const minInterval = parseFloat(document.getElementById("tbIntervalInput").value || "0.5");
+    try {
+      const body = { enabled: enabled, host: host, min_interval_s: minInterval };
+      if (token) body.token = token;
+      const res = await fetch("/api/cloud/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.cloud) updateCloudUi(data.cloud);
+        logEvent("ACCEPT", latest_packet_ctr_safe(), enabled ? "ThingsBoard Cloud Firewall ENABLED" : "ThingsBoard Cloud Firewall PAUSED");
+      }
+    } catch (e) {
+      console.error("Cloud config update failed:", e);
+    }
+  }
+
+  function latest_packet_ctr_safe() {
+    return lastPacketCounter > 0 ? lastPacketCounter : 0;
+  }
+
+  document.getElementById("btnCloudEnable").onclick = () => saveCloudConfig(true);
+  document.getElementById("btnCloudDisable").onclick = () => saveCloudConfig(false);
+  document.getElementById("btnCloudReset").onclick = async () => {
+    const res = await fetch("/api/cloud/reset", { method: "POST" });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.cloud) updateCloudUi(data.cloud);
+    }
+  };
+
   // Initial Scan
   scanPorts();
+  pollStatus();
   setInterval(scanPorts, 2000);
 </script>
 

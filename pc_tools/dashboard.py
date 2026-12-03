@@ -7,12 +7,15 @@ import os
 import sys
 import time
 import json
+import queue
 import random
 import threading
 import webbrowser
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 import urllib.parse
+import urllib.request
+import urllib.error
 
 import serial
 import serial.tools.list_ports as list_ports
@@ -57,6 +60,169 @@ latest_packet = {
     "hex": "AA01000000010A5A898C29A9322FDBA0",
     "timestamp": time.time()
 }
+
+# ThingsBoard Cloud Edge Gateway State
+TB_DEFAULT_HOST = os.environ.get("THINGSBOARD_HOST", "https://thingsboard.cloud").strip()
+TB_DEFAULT_TOKEN = os.environ.get("THINGSBOARD_TOKEN", "").strip()
+
+cloud_lock = threading.Lock()
+cloud_queue = queue.Queue(maxsize=100)
+cloud_config = {
+    "enabled": bool(TB_DEFAULT_TOKEN),
+    "host": TB_DEFAULT_HOST or "https://thingsboard.cloud",
+    "token": TB_DEFAULT_TOKEN,
+    "min_interval_s": 0.5,
+}
+cloud_stats = {
+    "uploaded_count": 0,
+    "blocked_count": 0,
+    "failed_count": 0,
+    "last_queued_ts": 0.0,
+    "last_upload_ts": 0.0,
+    "last_upload_temp": None,
+    "last_upload_counter": None,
+    "last_http_status": None,
+    "last_error": "",
+    "last_blocked_verdict": "",
+    "last_blocked_temp": None,
+    "last_blocked_counter": None,
+}
+
+
+# =============================================================================
+# THINGSBOARD CLOUD TELEMETRY FIREWALL & UPLOADER
+# =============================================================================
+
+def _mask_token(token: str) -> str:
+    """Returns a non-sensitive masked display string for an access token."""
+    if not token:
+        return ""
+    if len(token) <= 4:
+        return "****"
+    return "****" + token[-4:]
+
+
+def build_thingsboard_url(host: str, token: str) -> str:
+    """Constructs the ThingsBoard HTTP Device Telemetry API endpoint."""
+    base = (host or "https://thingsboard.cloud").strip().rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        base = "https://" + base
+    safe_token = urllib.parse.quote(token.strip(), safe="")
+    return f"{base}/api/v1/{safe_token}/telemetry"
+
+
+def get_cloud_status_safe() -> dict:
+    """Returns cloud gateway config and stats without leaking the raw token."""
+    with cloud_lock:
+        token = cloud_config["token"]
+        return {
+            "enabled": cloud_config["enabled"],
+            "host": cloud_config["host"],
+            "has_token": bool(token),
+            "token_masked": _mask_token(token),
+            "min_interval_s": cloud_config["min_interval_s"],
+            "uploaded_count": cloud_stats["uploaded_count"],
+            "blocked_count": cloud_stats["blocked_count"],
+            "failed_count": cloud_stats["failed_count"],
+            "last_upload_ts": cloud_stats["last_upload_ts"],
+            "last_upload_temp": cloud_stats["last_upload_temp"],
+            "last_upload_counter": cloud_stats["last_upload_counter"],
+            "last_http_status": cloud_stats["last_http_status"],
+            "last_error": cloud_stats["last_error"],
+            "last_blocked_verdict": cloud_stats["last_blocked_verdict"],
+            "last_blocked_temp": cloud_stats["last_blocked_temp"],
+            "last_blocked_counter": cloud_stats["last_blocked_counter"],
+        }
+
+
+def enqueue_cloud_check(event_dict: dict):
+    """Applies the zero-trust gateway filter before queuing telemetry for ThingsBoard."""
+    verdict = event_dict.get("verdict", "")
+    verified_hw = bool(event_dict.get("verified_hw", False))
+    temp = event_dict.get("temp")
+    counter = event_dict.get("counter")
+    cycles = event_dict.get("cycles", 0)
+
+    with cloud_lock:
+        if not cloud_config["enabled"]:
+            return
+
+        # Strict edge firewall: reject all attacks and unverified COM3-bypass streams
+        if verdict != "ACCEPT" or not verified_hw:
+            cloud_stats["blocked_count"] += 1
+            cloud_stats["last_blocked_verdict"] = verdict if verdict != "ACCEPT" else "UNVERIFIED"
+            cloud_stats["last_blocked_temp"] = temp
+            cloud_stats["last_blocked_counter"] = counter
+            return
+
+        if not cloud_config["token"]:
+            cloud_stats["last_error"] = "Device Access Token required"
+            return
+
+        now = time.time()
+        if now - cloud_stats["last_queued_ts"] < cloud_config["min_interval_s"]:
+            return
+        cloud_stats["last_queued_ts"] = now
+
+    payload = {
+        "temperature": round(float(temp), 2),
+        "temperature_f": round(float(temp) * 1.8 + 32.0, 2),
+        "counter": int(counter),
+        "cycles": int(cycles),
+        "verified": True,
+    }
+
+    if cloud_queue.full():
+        try:
+            cloud_queue.get_nowait()
+        except queue.Empty:
+            pass
+    cloud_queue.put_nowait(payload)
+
+
+def cloud_worker_loop():
+    """Asynchronous HTTPS uploader pushing ONLY STM32-verified ACCEPT packets."""
+    while True:
+        payload = cloud_queue.get()
+        try:
+            with cloud_lock:
+                enabled = cloud_config["enabled"]
+                host = cloud_config["host"]
+                token = cloud_config["token"]
+
+            if not enabled or not token:
+                continue
+
+            url = build_thingsboard_url(host, token)
+            body = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                status_code = getattr(resp, "status", 200)
+
+            with cloud_lock:
+                cloud_stats["uploaded_count"] += 1
+                cloud_stats["last_upload_ts"] = time.time()
+                cloud_stats["last_upload_temp"] = payload["temperature"]
+                cloud_stats["last_upload_counter"] = payload["counter"]
+                cloud_stats["last_http_status"] = status_code
+                cloud_stats["last_error"] = ""
+        except urllib.error.HTTPError as e:
+            with cloud_lock:
+                cloud_stats["failed_count"] += 1
+                cloud_stats["last_http_status"] = e.code
+                cloud_stats["last_error"] = f"HTTP {e.code}: Check Token/Endpoint"
+        except Exception as e:
+            with cloud_lock:
+                cloud_stats["failed_count"] += 1
+                cloud_stats["last_http_status"] = None
+                cloud_stats["last_error"] = str(e)[:120]
+        finally:
+            cloud_queue.task_done()
 
 
 # =============================================================================
@@ -148,7 +314,7 @@ def send_verifier_command(cmd_str):
     return False
 
 def record_packet_event(event_dict):
-    """Central updater for telemetry state, history, and broadcasts."""
+    """Central updater for telemetry state, history, cloud gateway, and broadcasts."""
     event_dict["timestamp"] = time.time()
     latest_packet.update(event_dict)
 
@@ -169,6 +335,9 @@ def record_packet_event(event_dict):
         current_stats["false_total"] += 1
         current_stats["false_def"] += 1
     current_stats["total_processed"] += 1
+
+    # Enforce ThingsBoard cloud firewall before recording history / broadcasting
+    enqueue_cloud_check(event_dict)
 
     with history_lock:
         packet_history.append(event_dict)
@@ -259,6 +428,7 @@ def serial_worker(port_name):
                                 "counter": counter,
                                 "temp": temp,
                                 "cycles": cycles,
+                                "verified_hw": True,
                                 "hex": current_hex_cache if current_hex_cache else "AA0100000001096055F153AD683E8D76"
                             }
                             record_packet_event(packet_event)
@@ -284,6 +454,7 @@ def serial_worker(port_name):
                                 "counter": counter,
                                 "temp": temp_c,
                                 "cycles": 23120,
+                                "verified_hw": False,
                                 "hex": frame.hex().upper()
                             }
                             record_packet_event(packet_event)
@@ -329,7 +500,7 @@ def disconnect_port():
 # ATTACK SIMULATION ENGINE (ASYNCHRONOUS)
 # =============================================================================
 
-def run_attack_task(mode, count):
+def run_attack_task(mode, count, restore_live=True):
     """Executes attack vectors asynchronously and broadcasts telemetry."""
     global active_serial
     if not active_serial or not active_serial.is_open:
@@ -343,21 +514,20 @@ def run_attack_task(mode, count):
         current_temp = latest_packet.get("temp", 26.0)
         current_ctr = latest_packet.get("counter", 10000)
         base_ctr = current_ctr + 500
-        for i in range(count):
+        for _ in range(count):
             base_ctr += 1
             pkt = build_packet(PROTOCOL_DEFAULT_NODE_ID, base_ctr, current_temp)
             with serial_lock:
                 if active_serial and active_serial.is_open:
                     active_serial.write(pkt)
             time.sleep(0.02)
-        send_verifier_command("CMD,RATE_LIMIT,1")
 
     elif mode == "tamper":
         send_verifier_command("CMD,RATE_LIMIT,0")
         current_temp = latest_packet.get("temp", 26.0)
         current_ctr = latest_packet.get("counter", 10000)
         base_ctr = current_ctr + 1000
-        for i in range(count):
+        for _ in range(count):
             base_ctr += 1
             pkt = bytearray(build_packet(PROTOCOL_DEFAULT_NODE_ID, base_ctr, current_temp))
             # Corrupt byte in HMAC tag (bytes 8..15)
@@ -367,27 +537,38 @@ def run_attack_task(mode, count):
                 if active_serial and active_serial.is_open:
                     active_serial.write(bytes(pkt))
             time.sleep(0.02)
-        send_verifier_command("CMD,RATE_LIMIT,1")
 
     elif mode == "replay":
         send_verifier_command("CMD,RATE_LIMIT,0")
         current_temp = latest_packet.get("temp", 26.0)
         current_ctr = latest_packet.get("counter", 10000)
-        # Replay stale counters that are <= the already accepted current_ctr
+        high_ctr = current_ctr + 1500
+        # Seed baseline counter so anti-replay window is armed even after reset
+        seed_pkt = build_packet(PROTOCOL_DEFAULT_NODE_ID, high_ctr, current_temp)
+        with serial_lock:
+            if active_serial and active_serial.is_open:
+                active_serial.write(seed_pkt)
+        time.sleep(0.05)
+
         for _ in range(count):
-            stale_ctr = max(1, current_ctr - random.randint(1, 200))
+            stale_ctr = max(1, high_ctr - random.randint(1, 200))
             pkt = build_packet(PROTOCOL_DEFAULT_NODE_ID, stale_ctr, current_temp)
             with serial_lock:
                 if active_serial and active_serial.is_open:
                     active_serial.write(pkt)
             time.sleep(0.02)
-        send_verifier_command("CMD,RATE_LIMIT,1")
 
     elif mode == "false_data":
         send_verifier_command("CMD,RATE_LIMIT,0")
         current_temp = latest_packet.get("temp", 26.0)
         current_ctr = latest_packet.get("counter", 10000)
         ctr = current_ctr + 2000
+        seed_pkt = build_packet(PROTOCOL_DEFAULT_NODE_ID, ctr, current_temp)
+        with serial_lock:
+            if active_serial and active_serial.is_open:
+                active_serial.write(seed_pkt)
+        time.sleep(0.05)
+
         for i in range(count):
             ctr += 1
             # Alternate between Out-of-Bounds (>85°C) and sudden thermal shock (+20°C in 20ms)
@@ -397,7 +578,6 @@ def run_attack_task(mode, count):
                 if active_serial and active_serial.is_open:
                     active_serial.write(pkt)
             time.sleep(0.02)
-        send_verifier_command("CMD,RATE_LIMIT,1")
 
     elif mode == "flood":
         send_verifier_command("CMD,RATE_LIMIT,1")  # Rate limit actively enforced
@@ -417,17 +597,16 @@ def run_attack_task(mode, count):
 
     elif mode == "all":
         # Run entire multi-vector benchmark sequentially
-        run_attack_task("clean", count)
-        time.sleep(0.5)
-        run_attack_task("tamper", count)
-        time.sleep(0.5)
-        run_attack_task("replay", count)
-        time.sleep(0.5)
-        run_attack_task("flood", count)
-        time.sleep(0.5)
-        run_attack_task("false_data", count)
-        time.sleep(0.5)
+        for sub_mode in ("clean", "tamper", "replay", "flood", "false_data"):
+            run_attack_task(sub_mode, count, restore_live=False)
+            time.sleep(0.5)
+
+    # Restore verifier rate-limiting and live Nano counter tracking
+    if restore_live:
+        time.sleep(0.2)
         send_verifier_command("CMD,RESET")
+        send_verifier_command("CMD,RATE_LIMIT,1")
+    else:
         send_verifier_command("CMD,RATE_LIMIT,1")
 
 
@@ -442,6 +621,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         # Silence standard HTTP request logs to keep terminal cyber-clean
         return
+
+    def _send_json(self, payload, status_code=200):
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(json.dumps(payload).encode("utf-8"))
 
     def do_GET(self):
         url = urllib.parse.urlparse(self.path)
@@ -461,14 +647,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         # 2. Ports API
         elif url.path == "/api/ports":
-            data = detect_hardware()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            self.wfile.write(json.dumps(data).encode("utf-8"))
+            self._send_json(detect_hardware())
 
-        # 3. Status API
+        # 3. Cloud Gateway Status API
+        elif url.path == "/api/cloud/status":
+            self._send_json(get_cloud_status_safe())
+
+        # 4. Status API
         elif url.path == "/api/status":
             with history_lock:
                 hist_copy = list(packet_history)
@@ -476,13 +661,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "active_port": active_port_name,
                 "latest_packet": latest_packet,
                 "stats": current_stats,
+                "cloud": get_cloud_status_safe(),
                 "history": hist_copy
             }
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            self.wfile.write(json.dumps(res).encode("utf-8"))
+            self._send_json(res)
 
         # 4. SSE Events Stream
         elif url.path == "/api/events":
@@ -556,10 +738,43 @@ class DashboardHandler(BaseHTTPRequestHandler):
             mode = req_data.get("mode", "clean")
             count = int(req_data.get("count", 10))
             threading.Thread(target=run_attack_task, args=(mode, count), daemon=True).start()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"status":"queued"}')
+            self._send_json({"status": "queued"})
+
+        elif url.path == "/api/cloud/config":
+            with cloud_lock:
+                if "host" in req_data and str(req_data["host"]).strip():
+                    cloud_config["host"] = str(req_data["host"]).strip()
+                if "token" in req_data and str(req_data["token"]).strip():
+                    cloud_config["token"] = str(req_data["token"]).strip()
+                if req_data.get("clear_token"):
+                    cloud_config["token"] = ""
+                if "min_interval_s" in req_data:
+                    try:
+                        cloud_config["min_interval_s"] = max(0.0, float(req_data["min_interval_s"]))
+                    except (TypeError, ValueError):
+                        pass
+                if "enabled" in req_data:
+                    cloud_config["enabled"] = bool(req_data["enabled"])
+                cloud_stats["last_error"] = "" if cloud_config["token"] or not cloud_config["enabled"] else "Device Access Token required"
+            self._send_json({"status": "ok", "cloud": get_cloud_status_safe()})
+
+        elif url.path == "/api/cloud/reset":
+            with cloud_lock:
+                cloud_stats.update({
+                    "uploaded_count": 0,
+                    "blocked_count": 0,
+                    "failed_count": 0,
+                    "last_queued_ts": 0.0,
+                    "last_upload_ts": 0.0,
+                    "last_upload_temp": None,
+                    "last_upload_counter": None,
+                    "last_http_status": None,
+                    "last_error": "",
+                    "last_blocked_verdict": "",
+                    "last_blocked_temp": None,
+                    "last_blocked_counter": None,
+                })
+            self._send_json({"status": "ok", "cloud": get_cloud_status_safe()})
 
         else:
             self.send_error(404)
@@ -604,8 +819,9 @@ def main():
     print("[*] Launching Hardware Bus Watcher...")
     print("=" * 65)
 
-    # Start Hardware auto-connection thread
+    # Start Hardware auto-connection thread and ThingsBoard Cloud Gateway worker
     threading.Thread(target=hardware_watcher_loop, daemon=True).start()
+    threading.Thread(target=cloud_worker_loop, daemon=True).start()
 
     # Initial scan report
     hw = detect_hardware()
